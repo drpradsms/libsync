@@ -41,7 +41,7 @@ asyncio_mode = "auto"
 log_cli = true
 
 [tool.vercel]
-entrypoint = "backend.main:app"
+entrypoint = "backend.vercel_entrypoint:app"
 
 [build-system]
 requires = ["poetry-core>=1.0.0"]
