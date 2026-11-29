@@ -8,7 +8,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
-from .api import auth, config, downloads, library, sync, websocket
+from .api import auth, config, downloads, library, share, sync, websocket
 from .api.websocket import manager
 from .models.database import AppDatabase
 from .services.client_activation import ClientOperationRegistry
