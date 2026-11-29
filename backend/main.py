@@ -289,6 +289,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
     if db_path is None:
         db_path = os.environ.get("STREAMRIP_DB_PATH", "data/streamrip.db")
     database_url = os.environ.get("DATABASE_URL")
+    if not database_url and os.environ.get("VERCEL") == "1":
+        raise RuntimeError("DATABASE_URL is required for persistent Vercel storage")
     db = (
         PostgresDatabase(database_url, legacy_path=db_path)
         if database_url

@@ -4,6 +4,7 @@ import os
 import tempfile
 from unittest.mock import AsyncMock, MagicMock
 
+import pytest
 from httpx import ASGITransport, AsyncClient
 
 from backend.main import create_app
@@ -28,6 +29,14 @@ class TestAppStartup:
             resp = await client.get("/api/auth/status")
         assert resp.status_code == 200
         assert isinstance(resp.json(), list)
+
+
+def test_vercel_startup_requires_neon_database_url(monkeypatch):
+    monkeypatch.setenv("VERCEL", "1")
+    monkeypatch.delenv("DATABASE_URL", raising=False)
+
+    with pytest.raises(RuntimeError, match="DATABASE_URL is required"):
+        create_app()
 
 
 class TestLifespanShutdown:
