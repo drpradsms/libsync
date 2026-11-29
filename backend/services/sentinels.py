@@ -13,7 +13,8 @@ from pathlib import Path
 
 import mutagen
 
-from .scan import mark_album_downloaded
+from ..models.database import db_call
+from .scan import mark_album_downloaded_async
 from .tracks import resolve_album_track_ids
 
 logger = logging.getLogger("streamrip")
@@ -347,13 +348,14 @@ async def reconcile_sentinels(
         try:
             source, source_album_id = sentinel_identity(record.payload)
             downloaded_at = sentinel_downloaded_at(record.payload)
-            existing = await asyncio.to_thread(
-                db.get_album_by_source_id, source, source_album_id
+            existing = await db_call(
+                db, "get_album_by_source_id", source, source_album_id
             )
             if existing is None:
                 track_count = _optional_positive_count(record.payload, "tracks_count")
-                album_id = await asyncio.to_thread(
-                    db.upsert_album,
+                album_id = await db_call(
+                    db,
+                    "upsert_album",
                     source,
                     source_album_id,
                     _metadata_text(record.payload, "title"),
@@ -366,7 +368,7 @@ async def reconcile_sentinels(
                 album_id = existing["id"]
 
             track_ids = await resolve_album_track_ids(db, clients, album_id)
-            catalog_tracks = await asyncio.to_thread(db.get_tracks, album_id)
+            catalog_tracks = await db_call(db, "get_tracks", album_id)
             await asyncio.to_thread(
                 validate_local_album,
                 record.folder,
@@ -374,8 +376,7 @@ async def reconcile_sentinels(
                 track_ids,
                 catalog_tracks,
             )
-            await asyncio.to_thread(
-                mark_album_downloaded,
+            await mark_album_downloaded_async(
                 db,
                 album_id,
                 local_folder_path=str(record.folder),

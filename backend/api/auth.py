@@ -7,6 +7,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import RedirectResponse
 from pydantic import BaseModel
 
+from ..models.database import db_call
 from ..services.client_activation import (
     ClientActivationShuttingDownError,
     ClientReloadBusyError,
@@ -82,8 +83,8 @@ async def auth_status(request: Request):
                 {
                     "source": source,
                     "authenticated": authenticated,
-                    "user_id": db.get_config(f"{source}_user_id"),
-                    "has_credentials": bool(db.get_config(token_key)),
+                    "user_id": await db_call(db, "get_config", f"{source}_user_id"),
+                    "has_credentials": bool(await db_call(db, "get_config", token_key)),
                 }
             )
         return sources

@@ -3,9 +3,8 @@
 import logging
 from typing import ClassVar
 
-from ..models.database import AppDatabase
+from ..models.database import AppDatabase, db_call
 from .event_bus import EventBus
-from .tasks import run_thread_write
 from .tracks import resolve_album_track_ids
 
 logger = logging.getLogger("streamrip")
@@ -28,7 +27,9 @@ class LibraryService:
         search=None,
     ):
         offset = (page - 1) * page_size
-        albums = self.db.get_albums(
+        albums = await db_call(
+            self.db,
+            "get_albums",
             source=source,
             status=status,
             search=search,
@@ -37,14 +38,14 @@ class LibraryService:
             limit=page_size,
             offset=offset,
         )
-        total = self.db.count_albums(source, status=status, search=search)
+        total = await db_call(self.db, "count_albums", source, status=status, search=search)
         return {"albums": albums, "total": total, "page": page, "page_size": page_size}
 
     async def get_album_detail(self, album_id):
-        album = self.db.get_album(album_id)
+        album = await db_call(self.db, "get_album", album_id)
         if album is None:
             return None
-        tracks = self.db.get_tracks(album_id)
+        tracks = await db_call(self.db, "get_tracks", album_id)
 
         # If no tracks cached, fetch from API
         if not tracks:
@@ -54,10 +55,10 @@ class LibraryService:
                 )
                 tracks = [
                     track
-                    for track in self.db.get_tracks(album_id)
+                    for track in await db_call(self.db, "get_tracks", album_id)
                     if track["source_track_id"] in current_ids
                 ]
-                album = self.db.get_album(album_id) or album
+                album = await db_call(self.db, "get_album", album_id) or album
             except Exception:
                 logger.exception("Failed to fetch tracks for album %s", album_id)
 
@@ -73,7 +74,8 @@ class LibraryService:
         from datetime import datetime
 
         existing_ids = {
-            a["source_album_id"] for a in self.db.get_albums(source, limit=100000)
+            a["source_album_id"]
+            for a in await db_call(self.db, "get_albums", source, limit=100000)
         }
         now = datetime.now().isoformat()
         new_count = 0
@@ -90,13 +92,7 @@ class LibraryService:
                 album_resp["added_to_library_at"] = now
             rows.append(album_resp)
 
-        # Batch every upsert into one connection/transaction off the event
-        # loop instead of one SQLite connection per album (#25).
-        await run_thread_write(
-            self.db.upsert_albums,
-            rows,
-            operation="library album batch write",
-        )
+        await db_call(self.db, "upsert_albums", rows)
 
         await self.event_bus.publish(
             "library_updated",
@@ -287,7 +283,9 @@ class LibraryService:
             parsed = self._extract_album_data(source, album)
             if parsed is None:
                 continue
-            existing = self.db.get_album_by_source_id(source, parsed["source_album_id"])
+            existing = await db_call(
+                self.db, "get_album_by_source_id", source, parsed["source_album_id"]
+            )
             enriched.append(
                 {
                     **parsed,

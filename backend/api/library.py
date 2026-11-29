@@ -13,12 +13,18 @@ from ..models.database import (
     AlbumDownloadStateConflictError,
     AlbumDownloadStateError,
     AlbumNotFoundError,
+    db_call,
 )
 from ..models.schemas import MarkDownloadedRequest
 from ..services import scan as scan_service
 from ..services.download import _parse_bool
 from ..services.paths import resolve_database_dir, resolve_downloads_root
-from ..services.scan import mark_album_downloaded, unmark_album_downloaded
+from ..services.scan import (
+    mark_album_downloaded,
+    mark_album_downloaded_async,
+    unmark_album_downloaded,
+    unmark_album_downloaded_async,
+)
 from ..services.tasks import run_thread_write
 from ..services.tracks import (
     TrackClientUnavailableError,
@@ -88,7 +94,7 @@ def _download_state_error(error: Exception) -> JSONResponse:
     return JSONResponse({"error": ALBUM_DOWNLOAD_STATE_ERROR_MESSAGE}, status_code=500)
 
 
-def _validate_local_folder_path(
+async def _validate_local_folder_path(
     db, raw: str | None
 ) -> tuple[str | None, JSONResponse | None]:
     """Resolve `raw` and verify it's inside the configured downloads root.
@@ -99,10 +105,10 @@ def _validate_local_folder_path(
     """
     if raw is None:
         return None, None
-    downloads_root_cfg = resolve_downloads_root(db)
+    downloads_root_cfg = await resolve_downloads_root(db)
     try:
-        resolved = Path(raw).resolve(strict=False)
-        root = Path(downloads_root_cfg).resolve(strict=False)
+        resolved = Path(raw).resolve(strict=False)  # noqa: ASYNC240
+        root = Path(downloads_root_cfg).resolve(strict=False)  # noqa: ASYNC240
     except (OSError, ValueError):
         return None, JSONResponse(
             {"error": "Invalid local_folder_path"}, status_code=400
@@ -145,7 +151,7 @@ async def get_albums(
 @router.get("/{source}/albums/{album_id}")
 async def get_album_detail(request: Request, source: str, album_id: int):
     service = request.app.state.library_service
-    album = request.app.state.db.get_album(album_id)
+    album = await db_call(request.app.state.db, "get_album", album_id)
     operation_source = album["source"] if album is not None else source
     with client_operation(request, {operation_source}):
         result = await service.get_album_detail(album_id)
@@ -166,15 +172,15 @@ async def refresh_library(request: Request, source: str):
 async def mark_downloaded(request: Request, album_id: int, body: MarkDownloadedRequest):
     require_work_admission(request)
     db = request.app.state.db
-    album = db.get_album(album_id)
+    album = await db_call(db, "get_album", album_id)
     if album is None:
         return JSONResponse({"error": "Album not found"}, status_code=404)
 
     sentinel_enabled = _parse_bool(
-        db.get_config("scan_sentinel_write_enabled"), default=True
+        await db_call(db, "get_config", "scan_sentinel_write_enabled"), default=True
     )
 
-    resolved_path, err = _validate_local_folder_path(db, body.local_folder_path)
+    resolved_path, err = await _validate_local_folder_path(db, body.local_folder_path)
     if err is not None:
         return err
 
@@ -187,30 +193,36 @@ async def mark_downloaded(request: Request, album_id: int, body: MarkDownloadedR
             return _track_identity_error(error)
 
     try:
-        await run_thread_write(
-            mark_album_downloaded,
-            db,
-            album_id,
-            local_folder_path=resolved_path,
-            dedup_db_dir=resolve_database_dir(db),
-            track_ids=track_ids,
-            sentinel_write_enabled=sentinel_enabled,
-            operation="manual mark-downloaded write",
-        )
+        write_options = {
+            "local_folder_path": resolved_path,
+            "dedup_db_dir": resolve_database_dir(db),
+            "track_ids": track_ids,
+            "sentinel_write_enabled": sentinel_enabled,
+        }
+        if hasattr(db, "pool"):
+            await mark_album_downloaded_async(db, album_id, **write_options)
+        else:
+            await run_thread_write(
+                mark_album_downloaded,
+                db,
+                album_id,
+                **write_options,
+                operation="manual mark-downloaded write",
+            )
     except (AlbumDownloadStateError, sqlite3.Error) as error:
         return _download_state_error(error)
     await request.app.state.event_bus.publish(
         "album_status_changed",
         {"album_id": album_id, "status": "complete"},
     )
-    return db.get_album(album_id)
+    return await db_call(db, "get_album", album_id)
 
 
 @router.post("/albums/{album_id}/unmark-downloaded")
 async def unmark_downloaded(request: Request, album_id: int):
     require_work_admission(request)
     db = request.app.state.db
-    album = db.get_album(album_id)
+    album = await db_call(db, "get_album", album_id)
     if album is None:
         return JSONResponse({"error": "Album not found"}, status_code=404)
 
@@ -223,21 +235,27 @@ async def unmark_downloaded(request: Request, album_id: int):
             return _track_identity_error(error)
 
     try:
-        await run_thread_write(
-            unmark_album_downloaded,
-            db,
-            album_id,
-            dedup_db_dir=resolve_database_dir(db),
-            track_ids=track_ids,
-            operation="manual unmark-downloaded write",
-        )
+        write_options = {
+            "dedup_db_dir": resolve_database_dir(db),
+            "track_ids": track_ids,
+        }
+        if hasattr(db, "pool"):
+            await unmark_album_downloaded_async(db, album_id, **write_options)
+        else:
+            await run_thread_write(
+                unmark_album_downloaded,
+                db,
+                album_id,
+                **write_options,
+                operation="manual unmark-downloaded write",
+            )
     except (AlbumDownloadStateError, sqlite3.Error) as error:
         return _download_state_error(error)
     await request.app.state.event_bus.publish(
         "album_status_changed",
         {"album_id": album_id, "status": "not_downloaded"},
     )
-    return db.get_album(album_id)
+    return await db_call(db, "get_album", album_id)
 
 
 @router.post("/scan-fuzzy")
@@ -250,9 +268,9 @@ async def start_scan(request: Request):
         )
 
     db = app.state.db
-    download_path = resolve_downloads_root(db)
+    download_path = await resolve_downloads_root(db)
     sentinel_enabled = _parse_bool(
-        db.get_config("scan_sentinel_write_enabled"), default=True
+        await db_call(db, "get_config", "scan_sentinel_write_enabled"), default=True
     )
 
     _prune_scan_jobs(app.state.scan_jobs, active_job_id=app.state.active_scan_job)

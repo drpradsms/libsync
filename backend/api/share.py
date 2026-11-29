@@ -6,6 +6,8 @@ from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request
 
+from ..models.database import db_call
+
 ALBUM_FIELDS = (
     "source",
     "source_album_id",
@@ -72,7 +74,7 @@ router = APIRouter(
 
 
 @router.get("/albums")
-def list_shared_albums(
+async def list_shared_albums(
     request: Request,
     source: Literal["qobuz", "tidal"],
     page: int = Query(default=1, ge=1),
@@ -81,15 +83,17 @@ def list_shared_albums(
 ):
     """List cached albums from one source, with bounded pagination."""
     db = request.app.state.db
-    albums = db.get_albums(
-        source=source,
+    albums = await db_call(
+        db,
+        "get_albums",
+        source,
         search=search,
         sort_by="added_to_library_at",
         sort_dir="DESC",
         limit=page_size,
         offset=(page - 1) * page_size,
     )
-    total = db.count_albums(source=source, search=search)
+    total = await db_call(db, "count_albums", source=source, search=search)
     return {
         "source": source,
         "page": page,
@@ -100,18 +104,18 @@ def list_shared_albums(
 
 
 @router.get("/albums/{source}/{source_album_id}")
-def get_shared_album(
+async def get_shared_album(
     request: Request,
     source: Literal["qobuz", "tidal"],
     source_album_id: str,
 ):
     """Return cached album and track metadata without local file details."""
     db = request.app.state.db
-    album = db.get_album_by_source_id(source, source_album_id)
+    album = await db_call(db, "get_album_by_source_id", source, source_album_id)
     if album is None:
         raise HTTPException(status_code=404, detail="Album not found.")
 
-    tracks = db.get_tracks(album["id"])
+    tracks = await db_call(db, "get_tracks", album["id"])
     return {
         "album": _select_fields(album, ALBUM_FIELDS),
         "tracks": [_select_fields(track, TRACK_FIELDS) for track in tracks],

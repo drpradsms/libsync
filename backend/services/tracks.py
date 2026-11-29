@@ -2,8 +2,7 @@
 
 from __future__ import annotations
 
-from ..models.database import AppDatabase
-from .tasks import run_thread_write
+from ..models.database import AppDatabase, db_call
 
 
 class TrackIdentityError(RuntimeError):
@@ -109,7 +108,7 @@ async def resolve_album_track_ids(
     db: AppDatabase, clients: dict, album_id: int
 ) -> tuple[str, ...]:
     """Resolve, validate, and atomically cache an album's complete track list."""
-    album_row = db.get_album(album_id)
+    album_row = await db_call(db, "get_album", album_id)
     if album_row is None:
         raise TrackIdentityError(f"Album {album_id} not found")
 
@@ -140,11 +139,11 @@ async def resolve_album_track_ids(
             f"Could not normalize the complete {source.title()} track catalog: {error}"
         ) from error
 
-    await run_thread_write(
-        db.cache_album_tracks,
+    await db_call(
+        db,
+        "cache_album_tracks",
         album_id,
         normalized,
         authoritative_count=authoritative_count,
-        operation="album track cache write",
     )
     return tuple(track["source_track_id"] for track in normalized)

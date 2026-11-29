@@ -2,11 +2,13 @@
 
 import os
 
+from ..models.database import db_call
 
-def resolve_downloads_root(db) -> str:
+
+async def resolve_downloads_root(db) -> str:
     """Resolve downloads root: database config, environment, then ``/music``."""
     return (
-        db.get_config("downloads_path")
+        await db_call(db, "get_config", "downloads_path")
         or os.environ.get("STREAMRIP_DOWNLOADS_PATH")
         or "/music"
     )

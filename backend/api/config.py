@@ -4,6 +4,7 @@ import logging
 
 from fastapi import APIRouter, HTTPException, Request
 
+from ..models.database import db_call
 from ..models.schemas import AppConfig, ConfigUpdate
 from ..services.client_activation import (
     ClientActivationShuttingDownError,
@@ -20,7 +21,7 @@ logger = logging.getLogger("streamrip")
 @router.get("")
 async def get_config(request: Request) -> AppConfig:
     db = request.app.state.db
-    raw = db.get_all_config()
+    raw = await db_call(db, "get_all_config")
     config_dict = {}
     for key, value in raw.items():
         if key in ("qobuz_quality", "tidal_quality", "max_connections"):
@@ -51,7 +52,7 @@ async def update_config(request: Request, body: ConfigUpdate):
         # updates cannot derive an app ID from stale config.
         if "qobuz_token" in updates and not updates.get("qobuz_app_id"):
             new_token = updates["qobuz_token"] or ""
-            old_token = request.app.state.db.get_config("qobuz_token") or ""
+            old_token = await db_call(request.app.state.db, "get_config", "qobuz_token") or ""
             if new_token and new_token != old_token:
                 updates["qobuz_app_id"] = "798273057"
                 logger.info(
@@ -80,10 +81,7 @@ async def reset_database(request: Request):
     """Reset library data and download history. Config and credentials are preserved."""
     require_work_admission(request)
     db = request.app.state.db
-    with db._connect() as conn:
-        conn.execute("DELETE FROM albums")
-        conn.execute("DELETE FROM tracks")
-        conn.execute("DELETE FROM sync_runs")
+    await db_call(db, "reset_library")
     logger.info("Database reset — library data cleared, config preserved")
     return {
         "message": "Library, tracks, and sync history cleared. Config and credentials preserved. Files on disk unchanged."

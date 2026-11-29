@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import re
+import stat
 import unicodedata
 from collections import defaultdict
 from dataclasses import dataclass
@@ -19,7 +20,7 @@ from pathlib import Path
 
 import mutagen
 
-from ..models.database import AlbumNotFoundError
+from ..models.database import AlbumNotFoundError, db_call
 from .tasks import run_thread_write
 from .tracks import resolve_album_track_ids
 
@@ -323,6 +324,9 @@ def _sentinel_payload(album: dict, downloaded_at: str) -> dict:
 def _write_sentinel(folder: str, payload: dict) -> bool:
     """Best-effort sentinel write. Returns True on success."""
     try:
+        directory_mode = os.stat(folder, follow_symlinks=False).st_mode
+        if not directory_mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH):
+            raise PermissionError("directory has no write permission bits")
         with open(os.path.join(folder, ".streamrip.json"), "w") as f:
             json.dump(payload, f)
         return True
@@ -353,14 +357,9 @@ def mark_album_downloaded(
     now: datetime | None = None,
     downloaded_at: str | None = None,
 ) -> None:
-    """Mark an album complete in DB, dedup DB, and optionally on disk.
-
-    Idempotent — calling repeatedly is safe. Sentinel writes degrade
-    gracefully on read-only mounts.
-    """
+    """Synchronous SQLite entry point retained for legacy callers and tests."""
     if not track_ids:
         raise ValueError("A complete non-empty track identity set is required")
-
     album_hint = db.get_album(album_id)
     if album_hint is None:
         raise AlbumNotFoundError(f"Album {album_id} not found")
@@ -373,12 +372,43 @@ def mark_album_downloaded(
         downloaded_at,
         local_folder_path,
     )
-
     if local_folder_path and sentinel_write_enabled:
         _write_sentinel(
             local_folder_path,
             _sentinel_payload(album, downloaded_at),
         )
+
+
+async def mark_album_downloaded_async(
+    db,
+    album_id: int,
+    *,
+    local_folder_path: str | None,
+    dedup_db_dir: str,
+    track_ids: tuple[str, ...],
+    sentinel_write_enabled: bool = True,
+    now: datetime | None = None,
+    downloaded_at: str | None = None,
+) -> None:
+    """Persist download state through either supported database backend."""
+    if not track_ids:
+        raise ValueError("A complete non-empty track identity set is required")
+    album_hint = await db_call(db, "get_album", album_id)
+    if album_hint is None:
+        raise AlbumNotFoundError(f"Album {album_id} not found")
+    downloaded_at = downloaded_at or (now or datetime.now()).isoformat()
+    album = await db_call(
+        db,
+        "apply_album_download_state",
+        album_id,
+        True,
+        track_ids,
+        _dedup_db_path(album_hint["source"], dedup_db_dir),
+        downloaded_at,
+        local_folder_path,
+    )
+    if local_folder_path and sentinel_write_enabled:
+        _write_sentinel(local_folder_path, _sentinel_payload(album, downloaded_at))
 
 
 def unmark_album_downloaded(
@@ -390,11 +420,35 @@ def unmark_album_downloaded(
 ) -> None:
     if not track_ids:
         raise ValueError("A complete non-empty track identity set is required")
-
     album = db.get_album(album_id)
     if album is None:
         raise AlbumNotFoundError(f"Album {album_id} not found")
     old_album = db.apply_album_download_state(
+        album_id,
+        False,
+        track_ids,
+        _dedup_db_path(album["source"], dedup_db_dir),
+        None,
+        None,
+    )
+    _remove_sentinel(old_album.get("local_folder_path"))
+
+
+async def unmark_album_downloaded_async(
+    db,
+    album_id: int,
+    *,
+    dedup_db_dir: str,
+    track_ids: tuple[str, ...],
+) -> None:
+    if not track_ids:
+        raise ValueError("A complete non-empty track identity set is required")
+    album = await db_call(db, "get_album", album_id)
+    if album is None:
+        raise AlbumNotFoundError(f"Album {album_id} not found")
+    old_album = await db_call(
+        db,
+        "apply_album_download_state",
         album_id,
         False,
         track_ids,
@@ -425,6 +479,11 @@ def _find_album_folders(root: Path, max_depth: int = 3) -> tuple[list[Path], lis
         if depth > max_depth:
             return
         try:
+            directory_mode = folder.stat(follow_symlinks=False).st_mode
+            readable = directory_mode & (stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH)
+            searchable = directory_mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            if not readable or not searchable:
+                raise PermissionError("directory lacks read or execute permission bits")
             children = list(folder.iterdir())
         except OSError as e:
             logger.warning("scan: skipping unreadable folder %s: %s", folder, e)
@@ -479,7 +538,7 @@ async def run_scan(
     the end via the provided event bus. File-system work runs in a
     worker thread so the event loop stays responsive.
     """
-    index = build_library_index(db.get_all_albums_for_index())
+    index = build_library_index(await db_call(db, "get_all_albums_for_index"))
 
     root = Path(download_path)
     if not root.is_dir():  # noqa: ASYNC240 — quick stat, no blocking I/O
@@ -539,7 +598,7 @@ async def run_scan(
                     interrupted = True
                     break
                 if meta.track_count != len(track_ids):
-                    album = db.get_album(album_id)
+                    album = await db_call(db, "get_album", album_id)
                     if album is None:
                         raise ValueError(f"Album {album_id} not found")
                     review.append(
@@ -568,16 +627,22 @@ async def run_scan(
                         "scan_progress", {"scanned": i, "total": total}
                     )
                     continue
-                await run_thread_write(
-                    mark_album_downloaded,
-                    db,
-                    album_id,
-                    local_folder_path=str(folder),
-                    dedup_db_dir=dedup_db_dir,
-                    track_ids=track_ids,
-                    sentinel_write_enabled=sentinel_write_enabled,
-                    operation="scan album download-state write",
-                )
+                write_options = {
+                    "local_folder_path": str(folder),
+                    "dedup_db_dir": dedup_db_dir,
+                    "track_ids": track_ids,
+                    "sentinel_write_enabled": sentinel_write_enabled,
+                }
+                if hasattr(db, "pool"):
+                    await mark_album_downloaded_async(db, album_id, **write_options)
+                else:
+                    await run_thread_write(
+                        mark_album_downloaded,
+                        db,
+                        album_id,
+                        **write_options,
+                        operation="scan album download-state write",
+                    )
             except Exception as e:
                 logger.exception(
                     "scan: could not mark album %s for %s", result.album_id, folder

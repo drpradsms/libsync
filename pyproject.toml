@@ -16,6 +16,7 @@ dependencies = [
   "httpx>=0.27",
   "websockets",
   "aiohttp>=3.14,<4.0",
+  "asyncpg>=0.30,<1.0",
   "qobuz @ git+https://github.com/arthursoares/qobuz_tidal_api_client.git@5e66211160aea59163a57445d27672f29ae7a7cf#subdirectory=clients/python",
   "tidal @ git+https://github.com/arthursoares/qobuz_tidal_api_client.git@5e66211160aea59163a57445d27672f29ae7a7cf#subdirectory=clients/python/tidal",
 ]

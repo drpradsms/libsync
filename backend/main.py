@@ -10,7 +10,8 @@ from fastapi import FastAPI
 
 from .api import auth, config, downloads, library, share, sync, websocket
 from .api.websocket import manager
-from .models.database import AppDatabase
+from .models.database import AppDatabase, db_call
+from .models.postgres_database import PostgresDatabase
 from .services.client_activation import ClientOperationRegistry
 from .services.download import DownloadService
 from .services.event_bus import EventBus
@@ -21,15 +22,13 @@ from .services.tasks import await_task_completion
 logger = logging.getLogger("streamrip")
 
 
-def _config_value(config: AppDatabase | Mapping[str, str], key: str) -> str | None:
-    if isinstance(config, Mapping):
-        return config.get(key)
-    return config.get_config(key)
+def _config_value(config: Mapping[str, str], key: str) -> str | None:
+    return config.get(key)
 
 
 def _init_client(
     source: str,
-    config: AppDatabase | Mapping[str, str],
+    config: Mapping[str, str],
     *,
     strict: bool = False,
 ):
@@ -97,11 +96,13 @@ def _init_client(
         return None
 
 
-def _init_clients(db: AppDatabase) -> dict:
+def _init_clients(config: Mapping[str, str] | AppDatabase) -> dict:
     """Initialize streaming clients from stored config, best effort."""
+    if not isinstance(config, Mapping):
+        config = config.get_all_config()
     clients = {}
     for source in ("qobuz", "tidal"):
-        client = _init_client(source, db)
+        client = _init_client(source, config)
         if client is not None:
             clients[source] = client
 
@@ -149,14 +150,14 @@ async def _start_auto_sync_if_enabled(
     without re-starting it.  Callers that *want* a restart (e.g. interval
     change in settings) must await ``sync_service.stop_auto_sync()`` first.
     """
-    enabled_raw = db.get_config("auto_sync_enabled") or "false"
+    enabled_raw = await db_call(db, "get_config", "auto_sync_enabled") or "false"
     if enabled_raw.lower() not in ("true", "1", "yes"):
         return
 
     if sync_service._auto_sync_task and not sync_service._auto_sync_task.done():
         return
 
-    interval_raw = db.get_config("auto_sync_interval")
+    interval_raw = await db_call(db, "get_config", "auto_sync_interval")
     interval_seconds = _parse_auto_sync_interval(interval_raw)
 
     # Pick the first available source
@@ -178,7 +179,7 @@ async def _start_auto_sync_if_enabled(
 
 
 async def _resolve_qobuz_credentials(
-    config: AppDatabase | Mapping[str, str], qobuz, *, strict: bool = False
+    config: Mapping[str, str], qobuz, *, strict: bool = False
 ) -> dict[str, str]:
     """Resolve a Qobuz app_secret for signing track/getFileUrl.
 
@@ -287,24 +288,25 @@ async def _resolve_qobuz_credentials(
 def create_app(db_path: str | None = None) -> FastAPI:
     if db_path is None:
         db_path = os.environ.get("STREAMRIP_DB_PATH", "data/streamrip.db")
-    db = AppDatabase(db_path)
-
-    # The download queue is in-memory only (D7); a restart forgets
-    # queued/in-flight items but leaves the corresponding albums stuck at
-    # download_status "queued"/"downloading" in the DB (#32). Reset them
-    # here so the UI doesn't show a permanent spinner. Does not re-enqueue.
-    reset_count = db.reset_transient_download_statuses()
-    if reset_count > 0:
-        logger.info(
-            "Reset %d albums stuck in queued/downloading from a previous run",
-            reset_count,
-        )
-    interrupted_syncs = db.interrupt_running_sync_runs()
-    if interrupted_syncs > 0:
-        logger.info(
-            "Marked %d sync runs interrupted from a previous process",
-            interrupted_syncs,
-        )
+    database_url = os.environ.get("DATABASE_URL")
+    db = (
+        PostgresDatabase(database_url, legacy_path=db_path)
+        if database_url
+        else AppDatabase(db_path)
+    )
+    if isinstance(db, AppDatabase):
+        reset_count = db.reset_transient_download_statuses()
+        if reset_count:
+            logger.info(
+                "Reset %d albums stuck in queued/downloading from a previous run",
+                reset_count,
+            )
+        interrupted_syncs = db.interrupt_running_sync_runs()
+        if interrupted_syncs:
+            logger.info(
+                "Marked %d sync runs interrupted from a previous process",
+                interrupted_syncs,
+            )
 
     event_bus = EventBus()
 
@@ -324,12 +326,10 @@ def create_app(db_path: str | None = None) -> FastAPI:
 
         event_bus.subscribe(event_type, _handler)
 
-    clients = _init_clients(db)
+    clients: dict = {}
     client_operations = ClientOperationRegistry()
 
-    download_path = db.get_config("downloads_path") or os.environ.get(
-        "STREAMRIP_DOWNLOADS_PATH", "/music"
-    )
+    download_path = os.environ.get("STREAMRIP_DOWNLOADS_PATH", "/music")
     library_service = LibraryService(db, event_bus, clients=clients)
     download_service = DownloadService(
         db,
@@ -404,6 +404,27 @@ def create_app(db_path: str | None = None) -> FastAPI:
         app.state.shutting_down = False
         app.state.scan_stop_event.clear()
         try:
+            if isinstance(db, PostgresDatabase):
+                await db.connect()
+            reset_count = await db_call(db, "reset_transient_download_statuses")
+            if reset_count:
+                logger.info(
+                    "Reset %d albums stuck in queued/downloading from a previous run",
+                    reset_count,
+                )
+            interrupted_syncs = await db_call(db, "interrupt_running_sync_runs")
+            if interrupted_syncs:
+                logger.info(
+                    "Marked %d sync runs interrupted from a previous process",
+                    interrupted_syncs,
+                )
+            stored_config = await db_call(db, "get_all_config")
+            if not clients:
+                clients.update(_init_clients(stored_config))
+            download_service.download_path = (
+                stored_config.get("downloads_path") or download_path
+            )
+
             # Open client sessions — both Qobuz and Tidal SDK clients are
             # async context managers.
             for name, client in clients.items():
@@ -416,7 +437,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
             # Resolve the real Qobuz app_id + secret from the live bundle.
             qobuz = clients.get("qobuz")
             if qobuz:
-                await _resolve_qobuz_credentials(db, qobuz)
+                await _resolve_qobuz_credentials(stored_config, qobuz)
 
             await _start_auto_sync_if_enabled(db, sync_service, clients)
             yield
@@ -434,6 +455,8 @@ def create_app(db_path: str | None = None) -> FastAPI:
                 app.state.shutdown_task,
                 operation="application shutdown",
             )
+            if isinstance(db, PostgresDatabase):
+                await db.close()
 
     app = FastAPI(title="streamrip", version="3.0.0", lifespan=lifespan)
     app.state.db = db
@@ -460,6 +483,7 @@ def create_app(db_path: str | None = None) -> FastAPI:
     app.include_router(auth.router)
     app.include_router(websocket.router)
     app.include_router(sync.router)
+    app.include_router(share.router)
 
     from fastapi.responses import FileResponse
 

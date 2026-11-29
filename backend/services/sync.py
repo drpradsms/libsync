@@ -3,7 +3,7 @@
 import asyncio
 import logging
 
-from ..models.database import AppDatabase
+from ..models.database import AppDatabase, db_call
 from .client_activation import ClientReloadBusyError
 from .event_bus import EventBus
 from .tasks import await_task_completion
@@ -71,18 +71,20 @@ class SyncService:
             source_album_id = parsed["source_album_id"]
             streaming_ids.add(source_album_id)
 
-            existing = self.db.get_album_by_source_id(source, source_album_id)
+            existing = await db_call(
+                self.db, "get_album_by_source_id", source, source_album_id
+            )
             if existing is None:
                 new_albums.append(parsed)
 
         # Find removed: albums in DB but not in streaming library
-        local_albums = self.db.get_albums(source, limit=10000)
+        local_albums = await db_call(self.db, "get_albums", source, limit=10000)
         removed_albums = [
             a for a in local_albums if a["source_album_id"] not in streaming_ids
         ]
 
         # Get last sync time
-        history = self.db.get_sync_history(source, limit=1)
+        history = await db_call(self.db, "get_sync_history", source, limit=1)
         last_sync = history[0]["completed_at"] if history else None
 
         return {
@@ -120,7 +122,7 @@ class SyncService:
         run_id: int | None = None
 
         try:
-            run_id = self.db.create_sync_run(source)
+            run_id = await db_call(self.db, "create_sync_run", source)
             await self.event_bus.publish(
                 "sync_started", {"source": source, "run_id": run_id}
             )
@@ -145,7 +147,9 @@ class SyncService:
                 except Exception:
                     logger.exception("Failed to enqueue auto-sync downloads")
 
-            self.db.complete_sync_run(
+            await db_call(
+                self.db,
+                "complete_sync_run",
                 run_id,
                 albums_found=refresh_result["total"],
                 albums_new=refresh_result["new"],
@@ -172,19 +176,19 @@ class SyncService:
             }
         except asyncio.CancelledError:
             if run_id is not None:
-                self.db.interrupt_sync_run(run_id)
+                await db_call(self.db, "interrupt_sync_run", run_id)
             raise
         except Exception as e:
             logger.exception("Sync failed for %s", source)
             if run_id is not None:
-                self.db.fail_sync_run(run_id)
+                await db_call(self.db, "fail_sync_run", run_id)
             return {"run_id": run_id, "status": "failed", "error": str(e)}
         finally:
             if current is not None:
                 self._sync_tasks.discard(current)
 
     async def get_history(self, source: str, limit: int = 10) -> list[dict]:
-        return self.db.get_sync_history(source, limit=limit)
+        return await db_call(self.db, "get_sync_history", source, limit=limit)
 
     async def start_auto_sync(
         self,

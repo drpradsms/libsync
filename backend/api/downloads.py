@@ -3,6 +3,7 @@
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from ..models.database import db_call
 from ..models.schemas import DownloadRequest
 from ..services.download import DownloadServiceStoppingError
 from ..services.paths import resolve_database_dir, resolve_downloads_root
@@ -24,7 +25,7 @@ async def get_queue(request: Request):
 
     # Merge DB history for completed/failed items not in the in-memory queue
     in_memory_ids = {q.get("source_album_id") for q in queue}
-    db_history = db.get_recent_downloads(limit=50)
+    db_history = await db_call(db, "get_recent_downloads", limit=50)
     for album in db_history:
         if album["source_album_id"] not in in_memory_ids:
             queue.append(
@@ -93,7 +94,7 @@ async def scan_downloads(request: Request):
             db,
             request.app.state._clients_ref,
             request.app.state.event_bus,
-            download_root=resolve_downloads_root(db),
+            download_root=await resolve_downloads_root(db),
             dedup_db_dir=resolve_database_dir(db),
         )
 

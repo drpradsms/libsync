@@ -1,5 +1,7 @@
 """Extended SQLite database with WAL mode for the web application."""
 
+import asyncio
+import inspect
 import logging
 import os
 import re
@@ -11,6 +13,25 @@ from datetime import datetime
 logger = logging.getLogger("streamrip")
 
 SCHEMA_VERSION = 2
+
+
+async def db_call(database, method: str, *args, **kwargs):
+    """Call synchronous SQLite or asynchronous PostgreSQL without blocking."""
+    operation = getattr(database, method)
+    if inspect.iscoroutinefunction(operation):
+        return await operation(*args, **kwargs)
+    task = asyncio.create_task(asyncio.to_thread(operation, *args, **kwargs))
+    try:
+        result = await asyncio.shield(task)
+    except asyncio.CancelledError:
+        try:
+            await asyncio.shield(task)
+        except Exception:
+            pass
+        raise
+    if inspect.isawaitable(result):
+        return await result
+    return result
 
 
 class AlbumDownloadStateError(RuntimeError):
@@ -889,6 +910,12 @@ class AppDatabase:
                 (source, limit),
             ).fetchall()
             return [dict(r) for r in rows]
+
+    def reset_library(self) -> None:
+        with self._connect() as conn:
+            conn.execute("DELETE FROM tracks")
+            conn.execute("DELETE FROM albums")
+            conn.execute("DELETE FROM sync_runs")
 
     # ── Config ──
 
