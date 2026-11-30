@@ -263,6 +263,8 @@
   let _tidalPollTimerId: ReturnType<typeof setInterval> | null = null;
 
   async function startTidalOAuth() {
+    // Reserve the tab during the click gesture so browsers do not block it after the request.
+    const authWindow = window.open('about:blank', '_blank');
     tidalOauthStep = 'waiting';
     tidalError = '';
     try {
@@ -276,8 +278,7 @@
       tidalUserCode = data.user_code;
       tidalVerificationUrl = data.verification_url;
 
-      // Open in new tab
-      window.open(tidalVerificationUrl, '_blank');
+      if (authWindow) authWindow.location.href = tidalVerificationUrl;
 
       // Poll automatically until authorized or expired
       const intervalMs = (data.interval ?? 5) * 1000;
@@ -293,6 +294,7 @@
         }
       }, expiresMs);
     } catch (e: any) {
+      authWindow?.close();
       tidalError = e?.message ?? 'Failed to start Tidal login';
       tidalOauthStep = 'error';
     }
@@ -350,6 +352,8 @@
   let tidalPkceError = $state('');
 
   async function startTidalPkce() {
+    // Reserve the tab during the click gesture so browsers do not block it after the request.
+    const authWindow = window.open('about:blank', '_blank');
     tidalPkceStep = 'idle';
     tidalPkceError = '';
     try {
@@ -363,8 +367,9 @@
       tidalPkceAuthUrl = data.auth_url;
       tidalPkceRedirectUri = data.redirect_uri_prefix;
       tidalPkceStep = 'awaiting_paste';
-      window.open(tidalPkceAuthUrl, '_blank');
+      if (authWindow) authWindow.location.href = tidalPkceAuthUrl;
     } catch (e: any) {
+      authWindow?.close();
       tidalPkceError = e?.message ?? 'Failed to start Tidal HiRes login';
       tidalPkceStep = 'error';
     }
