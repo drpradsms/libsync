@@ -9,6 +9,7 @@ from collections.abc import Awaitable, Callable, Mapping
 from contextlib import contextmanager
 from typing import Any
 
+from ..models.database import db_call
 from .tasks import await_task_completion
 
 logger = logging.getLogger("streamrip")
@@ -184,7 +185,7 @@ async def activate_config_updates(
                         "Prepared credentials changed an unreserved source"
                     )
 
-                current_config = app.state.db.get_all_config()
+                current_config = await db_call(app.state.db, "get_all_config")
                 serialized = _serialize_updates(prepared)
                 staged = {**current_config, **serialized}
 
@@ -215,7 +216,7 @@ async def activate_config_updates(
                             "Application is shutting down"
                         )
 
-                    await asyncio.to_thread(app.state.db.set_config_batch, serialized)
+                    await db_call(app.state.db, "set_config_batch", serialized)
 
                     shared_clients = app.state._clients_ref
                     retired: dict[str, Any] = {}

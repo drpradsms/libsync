@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from ..models.database import AppDatabase
+from ..models.database import AppDatabase, db_call
 from ..models.schemas import DEFAULT_FOLDER_FORMAT, DEFAULT_TRACK_FORMAT
 from .event_bus import EventBus
 from .paths import resolve_database_dir
@@ -229,7 +229,9 @@ class DownloadService:
                 # queued ahead of it are already marked "queued" in the DB, and
                 # bailing out here would strand them with no worker started.
                 try:
-                    album = self.db.get_album_by_source_id(source, source_album_id)
+                    album = await db_call(
+                        self.db, "get_album_by_source_id", source, source_album_id
+                    )
                     if album is None:
                         # Prefer metadata supplied by the caller (e.g. search
                         # results already carry title/artist/cover). Only
@@ -252,7 +254,9 @@ class DownloadService:
                             raise DownloadServiceStoppingError(
                                 "Download service is shutting down"
                             )
-                        album_id = self.db.upsert_album(
+                        album_id = await db_call(
+                            self.db,
+                            "upsert_album",
                             source=source,
                             source_album_id=source_album_id,
                             title=meta["title"],
@@ -262,7 +266,7 @@ class DownloadService:
                             release_date=meta.get("release_date"),
                             added_to_library_at=datetime.now().isoformat(),
                         )
-                        album = self.db.get_album(album_id)
+                        album = await db_call(self.db, "get_album", album_id)
                         if album is None:
                             logger.warning(
                                 "Failed to create album entry for %s", source_album_id
@@ -291,7 +295,7 @@ class DownloadService:
                         "force": force,
                     }
                     self._queue.append(item)
-                    self.db.update_album_status(album["id"], "queued")
+                    await db_call(self.db, "update_album_status", album["id"], "queued")
                     items.append(item)
                 except Exception as exc:
                     logger.exception(
@@ -346,23 +350,31 @@ class DownloadService:
         self._queue = [i for i in self._queue if i["id"] not in dropped]
 
     async def cancel(self, item_ids: list[str]):
-        for item_id in item_ids:
-            for item in self._queue:
-                if item["id"] != item_id or item["status"] not in (
-                    "pending",
-                    "downloading",
-                ):
-                    continue
-                if item["status"] == "downloading":
-                    # The SDK can't be interrupted mid-album, so record the
-                    # request and let the worker re-check it once the download
-                    # returns. Only in-flight items need this: a pending item
-                    # is skipped on status alone, and recording its ID would
-                    # leak it for the life of the process, since the worker
-                    # never visits that item again.
-                    self._cancel_requested.add(item_id)
-                item["status"] = "cancelled"
-                self.db.update_album_status(item["album_db_id"], "not_downloaded")
+        cancelled = []
+        requested_ids = set(item_ids)
+        for item in self._queue:
+            if item["id"] not in requested_ids or item["status"] not in (
+                "pending",
+                "downloading",
+            ):
+                continue
+            if item["status"] == "downloading":
+                # The SDK can't be interrupted mid-album, so record the
+                # request and let the worker re-check it once the download
+                # returns. Only in-flight items need this: a pending item
+                # is skipped on status alone, and recording its ID would
+                # leak it for the life of the process, since the worker
+                # never visits that item again.
+                self._cancel_requested.add(item["id"])
+            item["status"] = "cancelled"
+            cancelled.append(item)
+
+        await asyncio.gather(
+            *(
+                db_call(self.db, "update_album_status", item["album_db_id"], "not_downloaded")
+                for item in cancelled
+            )
+        )
 
     async def cancel_all(self):
         ids = [
@@ -372,14 +384,14 @@ class DownloadService:
         ]
         await self.cancel(ids)
 
-    def _settle_pending_for_shutdown(self) -> list[tuple[str, BaseException]]:
+    async def _settle_pending_for_shutdown(self) -> list[tuple[str, BaseException]]:
         errors: list[tuple[str, BaseException]] = []
         for item in self._queue:
             if item["status"] != "pending":
                 continue
             item["status"] = "cancelled"
             try:
-                self.db.update_album_status(item["album_db_id"], "not_downloaded")
+                await db_call(self.db, "update_album_status", item["album_db_id"], "not_downloaded")
             except Exception as error:
                 errors.append(
                     (f"pending album {item['source_album_id']} status", error)
@@ -401,7 +413,7 @@ class DownloadService:
     async def _drain_shutdown(self) -> None:
         errors: list[tuple[str, BaseException]] = []
         try:
-            errors.extend(self._settle_pending_for_shutdown())
+            errors.extend(await self._settle_pending_for_shutdown())
         except Exception as error:
             errors.append(("pending queue settlement", error))
         worker = self._worker_task
@@ -467,7 +479,7 @@ class DownloadService:
                     continue
 
                 item["status"] = "downloading"
-                self.db.update_album_status(item["album_db_id"], "downloading")
+                await db_call(self.db, "update_album_status", item["album_db_id"], "downloading")
                 await self.event_bus.publish(
                     "download_progress",
                     {
@@ -493,8 +505,11 @@ class DownloadService:
                     if item["id"] in self._cancel_requested:
                         self._cancel_requested.discard(item["id"])
                         item["status"] = "cancelled"
-                        self.db.update_album_status(
-                            item["album_db_id"], "not_downloaded"
+                        await db_call(
+                            self.db,
+                            "update_album_status",
+                            item["album_db_id"],
+                            "not_downloaded",
                         )
                         logger.info(
                             "Download of %s cancelled after completion", item["title"]
@@ -507,7 +522,9 @@ class DownloadService:
                         # hides the folder from every later scan.
                         # ``set_album_download_state`` COALESCEs the path, so a
                         # None keeps whatever a previous scan recorded.
-                        self.db.set_album_download_state(
+                        await db_call(
+                            self.db,
+                            "set_album_download_state",
                             item["album_db_id"],
                             downloaded_at=datetime.now().isoformat(),
                             local_folder_path=item.get("local_folder_path"),
@@ -528,7 +545,9 @@ class DownloadService:
                     # still shows it after a restart. "failed" is not terminal:
                     # enqueue looks albums up by source id, never by status, so
                     # the album stays re-queueable.
-                    self.db.update_album_status(
+                    await db_call(
+                        self.db,
+                        "update_album_status",
                         item["album_db_id"],
                         "failed",
                         downloaded_at=datetime.now().isoformat(),
@@ -551,7 +570,10 @@ class DownloadService:
             if self._worker_task is current:
                 self._worker_task = None
 
-    def _build_dl_config_kwargs(
+    async def _get_config(self, key: str):
+        return await db_call(self.db, "get_config", key)
+
+    async def _build_dl_config_kwargs_async(
         self,
         *,
         source: str,
@@ -567,33 +589,70 @@ class DownloadService:
         """
         kwargs: dict = {
             "output_dir": (
-                self.db.get_config("downloads_path")
+                await self._get_config("downloads_path")
                 or self.download_path
                 or os.environ.get("STREAMRIP_DOWNLOADS_PATH", "/music")
             ),
             "quality": quality,
-            "folder_format": self.db.get_config("folder_format")
+            "folder_format": await self._get_config("folder_format")
             or DEFAULT_FOLDER_FORMAT,
-            "track_format": self.db.get_config("track_format") or DEFAULT_TRACK_FORMAT,
+            "track_format": await self._get_config("track_format") or DEFAULT_TRACK_FORMAT,
             "max_connections": int(
-                self.db.get_config("max_connections") or self.max_connections
+                await self._get_config("max_connections") or self.max_connections
             ),
             "embed_cover": _parse_bool(
-                self.db.get_config("embed_artwork"), default=True
+                await self._get_config("embed_artwork"), default=True
             ),
-            "cover_size": self.db.get_config("artwork_size") or "large",
+            "cover_size": await self._get_config("artwork_size") or "large",
             "source_subdirectories": _parse_bool(
-                self.db.get_config("source_subdirectories"), default=False
+                await self._get_config("source_subdirectories"), default=False
             ),
             "disc_subdirectories": _parse_bool(
-                self.db.get_config("disc_subdirectories"), default=True
+                await self._get_config("disc_subdirectories"), default=True
             ),
             "skip_downloaded": not item.get("force", False),
             "downloads_db_path": downloads_db,
         }
         if source == "qobuz":
             kwargs["download_booklets"] = _parse_bool(
-                self.db.get_config("qobuz_download_booklets"), default=True
+                await self._get_config("qobuz_download_booklets"), default=True
+            )
+        return kwargs
+
+    def _build_dl_config_kwargs(
+        self,
+        *,
+        source: str,
+        item: dict,
+        quality: int,
+        downloads_db: str | None,
+    ) -> dict:
+        """Synchronous SQLite compatibility helper for existing callers."""
+        if hasattr(self.db, "pool"):
+            raise RuntimeError("Use _build_dl_config_kwargs_async with PostgreSQL")
+        get_config = self.db.get_config
+        kwargs: dict = {
+            "output_dir": get_config("downloads_path")
+            or self.download_path
+            or os.environ.get("STREAMRIP_DOWNLOADS_PATH", "/music"),
+            "quality": quality,
+            "folder_format": get_config("folder_format") or DEFAULT_FOLDER_FORMAT,
+            "track_format": get_config("track_format") or DEFAULT_TRACK_FORMAT,
+            "max_connections": int(get_config("max_connections") or self.max_connections),
+            "embed_cover": _parse_bool(get_config("embed_artwork"), default=True),
+            "cover_size": get_config("artwork_size") or "large",
+            "source_subdirectories": _parse_bool(
+                get_config("source_subdirectories"), default=False
+            ),
+            "disc_subdirectories": _parse_bool(
+                get_config("disc_subdirectories"), default=True
+            ),
+            "skip_downloaded": not item.get("force", False),
+            "downloads_db_path": downloads_db,
+        }
+        if source == "qobuz":
+            kwargs["download_booklets"] = _parse_bool(
+                get_config("qobuz_download_booklets"), default=True
             )
         return kwargs
 
@@ -625,7 +684,7 @@ class DownloadService:
         # Quality is per-source (each streaming service has its own tier scale).
         quality_key = f"{source}_quality"
         quality = 3
-        q_val = self.db.get_config(quality_key)
+        q_val = await self._get_config(quality_key)
         if q_val:
             quality = int(q_val)
 
@@ -639,7 +698,7 @@ class DownloadService:
             )
             downloads_db = os.path.join(db_dir, db_filename)
 
-        config_kwargs = self._build_dl_config_kwargs(
+        config_kwargs = await self._build_dl_config_kwargs_async(
             source=source, item=item, quality=quality, downloads_db=downloads_db
         )
 
@@ -771,7 +830,9 @@ class DownloadService:
         # None of every omitted kwarg, which used to wipe the cover art off
         # every album the moment its download finished.
         if result.title and result.artist:
-            self.db.update_album_resolved_metadata(
+            await db_call(
+                self.db,
+                "update_album_resolved_metadata",
                 item["album_db_id"],
                 title=result.title,
                 artist=result.artist,
@@ -795,7 +856,7 @@ class DownloadService:
             )
 
         # Update track statuses in web DB
-        self._update_track_statuses_from_result(item, result)
+        await self._update_track_statuses_from_result(item, result)
 
         logger.info(
             "Download complete: %s - %s (%d/%d tracks)",
@@ -805,17 +866,19 @@ class DownloadService:
             result.total,
         )
 
-    def _update_track_statuses_from_result(self, item: dict, result):
+    async def _update_track_statuses_from_result(self, item: dict, result):
         """Update track download_status in the web DB from AlbumResult."""
-        album = self.db.get_album_by_source_id(item["source"], item["source_album_id"])
+        album = await db_call(
+            self.db, "get_album_by_source_id", item["source"], item["source_album_id"]
+        )
         if not album:
             return
 
-        tracks = self.db.get_tracks(album["id"])
+        tracks = await db_call(self.db, "get_tracks", album["id"])
         if not tracks:
             return
 
         downloaded_ids = {str(t.track_id) for t in result.tracks if t.success}
         for track in tracks:
             if track["source_track_id"] in downloaded_ids:
-                self.db.update_track_status(track["id"], "complete")
+                await db_call(self.db, "update_track_status", track["id"], "complete")

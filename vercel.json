@@ -7,14 +7,21 @@
     },
     "frontend": {
       "root": "frontend",
-      "framework": "sveltekit-1"
+      "framework": "sveltekit-1",
+      "outputDirectory": "build"
     }
   },
   "rewrites": [
     {
-      "source": "/(.*)",
+      "source": "/api/(.*)",
       "destination": {
         "service": "web"
+      }
+    },
+    {
+      "source": "/(.*)",
+      "destination": {
+        "service": "frontend"
       }
     }
   ]

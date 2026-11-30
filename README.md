@@ -119,6 +119,15 @@ Separate targets if you want more control:
 7. Click **Save**.
 8. Go to **Library** → **Refresh Library** to pull in your favorites.
 
+## Read-only metadata sharing API
+
+The app can expose cached Qobuz and Tidal album/track metadata to trusted clients without sharing account credentials, local file paths, or audio files. Configure a long, unique `LIBSYNC_SHARE_API_TOKEN` secret in the server environment; requests must send it as `Authorization: Bearer <token>`. The endpoints return `503` until the token is configured and never include file paths or download-status fields.
+
+- `GET /api/share/v1/albums?source=qobuz&page=1&page_size=50` — paginated album metadata (`source` is `qobuz` or `tidal`; optional `search` filters titles and artists).
+- `GET /api/share/v1/albums/{source}/{source_album_id}` — one album with its cached track metadata.
+
+The API only serves data already in Libsync’s local library; refresh the library in Settings to update it. Treat the bearer token as a password and share it only with clients you trust. On Vercel, SQLite and local files are ephemeral, so use persistent storage or a self-hosted deployment before relying on this API to retain your library or credentials.
+
 ## Architecture (one-paragraph version)
 
 `backend/` is a FastAPI app serving both a REST API and a WebSocket channel. `frontend/` is a SvelteKit app compiled to static HTML/CSS/JS and served by the backend. State lives in a single SQLite database (`backend/models/database.py`) — albums, tracks, config, sync history. Streaming-service access goes through [`arthursoares/qobuz_tidal_api_client`](https://github.com/arthursoares/qobuz_tidal_api_client), consumed as a git submodule at `sdks/qobuz_api_client/`, which provides two separate Python packages: `qobuz` and `tidal`. Each exposes an `AlbumDownloader` with progress callbacks that the backend wires to WebSocket events. There is no CLI, no TOML config file, no hidden process — everything the app does is controlled from the Settings page and persisted in the SQLite DB.
